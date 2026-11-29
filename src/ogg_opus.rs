@@ -78,14 +78,32 @@ pub struct Encoder {
     opus_buf: Vec<u8>,
 }
 
-fn write_opus_header<W: std::io::Write>(w: &mut W) -> std::io::Result<()> {
+/// The pre-skip to write in the ID header for an encoder whose algorithmic delay is `lookahead`
+/// samples at `sample_rate`.
+///
+/// RFC 7845 section 4.2 and section 5.1 ("Pre-skip"): pre-skip is the number of samples the
+/// decoder must discard, always counted at 48 kHz whatever the input rate. Rounding up errs on
+/// dropping a fraction of a sample of real audio rather than keeping encoder padding.
+fn pre_skip_48k(lookahead: i32, sample_rate: usize) -> Result<u16> {
+    let pre_skip = usize::try_from(lookahead)
+        .ok()
+        .and_then(|l| (l * 48_000).div_ceil(sample_rate).try_into().ok());
+    match pre_skip {
+        Some(pre_skip) => Ok(pre_skip),
+        None => {
+            crate::bail!("opus lookahead {lookahead} at {sample_rate} Hz does not fit pre-skip")
+        }
+    }
+}
+
+fn write_opus_header<W: std::io::Write>(w: &mut W, pre_skip: u16) -> std::io::Result<()> {
     use byteorder::WriteBytesExt;
 
     // https://wiki.xiph.org/OggOpus#ID_Header
     w.write_all(b"OpusHead")?;
     w.write_u8(1)?; // version
     w.write_u8(1)?; // channel count
-    w.write_u16::<byteorder::LittleEndian>(3840)?; // pre-skip
+    w.write_u16::<byteorder::LittleEndian>(pre_skip)?; // pre-skip, in 48 kHz samples (RFC 7845 sections 4.2 and 5.1)
     w.write_u32::<byteorder::LittleEndian>(48000)?; //  sample-rate in Hz
     w.write_i16::<byteorder::LittleEndian>(0)?; // output gain Q7.8 in dB
     w.write_u8(0)?; // channel map
@@ -120,7 +138,7 @@ impl Encoder {
     /// written as `NAME=value` user comments (e.g. `("TITLE", "...")`). The
     /// names should be printable ASCII without `=`.
     pub fn new_with_tags(sample_rate: usize, tags: &[(&str, &str)]) -> Result<Self> {
-        let encoder = opus2::Encoder::new(
+        let mut encoder = opus2::Encoder::new(
             sample_rate as u32,
             opus2::Channels::Mono,
             opus2::Application::Voip,
@@ -128,7 +146,8 @@ impl Encoder {
         let all_data = Vec::new();
         let mut pw = ogg::PacketWriter::new(all_data);
         let mut head = Vec::new();
-        write_opus_header(&mut head)?;
+        let pre_skip = pre_skip_48k(encoder.get_lookahead()?, sample_rate)?;
+        write_opus_header(&mut head, pre_skip)?;
         pw.write_packet(head, 42, ogg::PacketWriteEndInfo::EndPage, 0)?;
         let mut tags_packet = Vec::new();
         write_opus_tags(&mut tags_packet, tags)?;
@@ -287,6 +306,8 @@ impl Decoder {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Cursor;
+
     use super::*;
 
     // `OpusHead` is read straight from the bytes of the 19-byte ID header (RFC 7845 section
@@ -319,11 +340,79 @@ mod tests {
         Ok(())
     }
 
+    // Every sample rate libopus accepts for encoding.
+    const SAMPLE_RATES: [usize; 5] = [8_000, 12_000, 16_000, 24_000, 48_000];
+
+    // The pre-skip in the ID header is the delay of the encoder that produced the stream, at 48
+    // kHz (RFC 7845 sections 4.2 and 5.1). Players drop exactly pre-skip samples from the start:
+    // too few leaves encoder padding at the start of the audio, too many cuts real audio and
+    // shifts it against anything it must stay in sync with.
+    // https://www.rfc-editor.org/info/rfc7845/#section-4.2
+    #[test]
+    fn pre_skip_is_encoder_delay() -> Result<()> {
+        for sample_rate in SAMPLE_RATES {
+            let encoder = Encoder::new(sample_rate)?;
+            let mut reader = ogg::PacketReader::new(Cursor::new(encoder.header_data()));
+            let head = OpusHead::from_slice(&reader.read_packet_expected()?.data)?;
+            let mut encoder = opus2::Encoder::new(
+                sample_rate as u32,
+                opus2::Channels::Mono,
+                opus2::Application::Voip,
+            )?;
+            let lookahead = encoder.get_lookahead()? as u32;
+            assert_eq!(48_000 % sample_rate, 0, "{sample_rate} Hz does not divide 48 kHz");
+            let expected = lookahead * (48_000 / sample_rate as u32);
+
+            assert!(expected > 0, "{sample_rate} Hz");
+            assert_eq!(u32::from(head.pre_skip), expected, "{sample_rate} Hz");
+        }
+        Ok(())
+    }
+
+    // Decoding a stream and dropping pre-skip samples, as a player does, gives back the input
+    // aligned with the original timeline: an impulse comes out where it went in. This is the
+    // property pre-skip exists for (RFC 7845 section 4.2), checked end to end at every rate.
+    #[test]
+    fn pre_skip_aligns_decoded_audio_with_input() -> Result<()> {
+        const IMPULSE_AT: usize = 5 * OPUS_ENCODER_FRAME_SIZE + 123;
+        for sample_rate in SAMPLE_RATES {
+            let mut pcm = vec![0f32; 10 * OPUS_ENCODER_FRAME_SIZE];
+            pcm[IMPULSE_AT] = 0.9;
+            let mut encoder = Encoder::new(sample_rate)?;
+            let mut stream = encoder.header_data().to_vec();
+            stream.extend(encoder.encode_page(&pcm)?);
+
+            let mut reader = ogg::PacketReader::new(Cursor::new(stream));
+            let head = OpusHead::from_slice(&reader.read_packet_expected()?.data)?;
+            reader.read_packet_expected()?; // OpusTags
+            let mut decoder = opus2::Decoder::new(sample_rate as u32, opus2::Channels::Mono)?;
+            let mut decoded = Vec::new();
+            let mut buf = vec![0f32; 5760];
+            while let Some(packet) = reader.read_packet()? {
+                let n = decoder.decode_float(&packet.data, &mut buf, false)?;
+                decoded.extend_from_slice(&buf[..n]);
+            }
+
+            let skip = usize::from(head.pre_skip) * sample_rate / 48_000;
+            let peak = decoded[skip..]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+                .map(|(i, _)| i)
+                .unwrap();
+            // Opus is lossy: the impulse is smeared over neighbouring samples, and at 48 kHz the
+            // largest decoded sample lands one before the input one. The exact pre-skip value is
+            // checked by `pre_skip_is_encoder_delay`; this test catches misalignment, not rounding.
+            assert!(peak.abs_diff(IMPULSE_AT) <= 1, "{sample_rate} Hz: impulse at {peak}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn opus_tags() -> Result<()> {
         let tags = [("TITLE", "Hello"), ("ARTIST", "Kyutai")];
         let encoder = Encoder::new_with_tags(24000, &tags)?;
-        let mut reader = ogg::PacketReader::new(std::io::Cursor::new(encoder.header_data()));
+        let mut reader = ogg::PacketReader::new(Cursor::new(encoder.header_data()));
         let head = reader.read_packet_expected()?;
         assert!(head.data.starts_with(b"OpusHead"));
         let packet = reader.read_packet_expected()?.data;
@@ -338,7 +427,7 @@ mod tests {
         assert_eq!(packet, expected);
         // Without tags, the comment header is left empty.
         let encoder = Encoder::new(24000)?;
-        let mut reader = ogg::PacketReader::new(std::io::Cursor::new(encoder.header_data()));
+        let mut reader = ogg::PacketReader::new(Cursor::new(encoder.header_data()));
         reader.read_packet_expected()?;
         assert_eq!(reader.read_packet_expected()?.data.len(), 8 + 4 + 11 + 4);
         Ok(())

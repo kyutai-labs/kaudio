@@ -186,9 +186,47 @@ impl Encoder {
     }
 }
 
+/// Handles one Ogg Opus packet: an ID header resets `pre_skip` from its pre-skip field, a comment
+/// header is ignored, and an audio packet is decoded into `out`. Returns the number of samples
+/// written at the start of `out`, after dropping the samples still owed to the pre-skip.
+fn decode_packet(
+    decoder: &mut opus2::Decoder,
+    output_rate: usize,
+    pre_skip: &mut usize,
+    packet: &[u8],
+    out: &mut [f32],
+) -> Result<usize> {
+    if packet.starts_with(b"OpusHead") {
+        // RFC 7845 section 5.1: the ID header may be followed by a channel mapping table, only
+        // its first 19 bytes hold the fixed fields read here.
+        let head = OpusHead::from_slice(packet.get(..OPUS_HEAD_LEN).unwrap_or(packet))?;
+        // RFC 7845 section 4.2: the pre-skip is counted at 48 kHz, and a decoder outputting at
+        // another rate must scale it to that rate. Rounding up drops every output sample whose
+        // start lies within the pre-skip region, so no encoder start-up sample leaks into the
+        // output.
+        // https://www.rfc-editor.org/rfc/rfc7845#section-4.2
+        *pre_skip = (head.pre_skip as usize * output_rate).div_ceil(48_000);
+        return Ok(0);
+    }
+    if packet.starts_with(b"OpusTags") {
+        return Ok(0);
+    }
+    let decoded = decoder.decode_float(packet, out, /* Forward Error Correction */ false)?;
+    // RFC 7845 section 4.2: discard the pre-skip from the decoded output. It can be longer than
+    // one packet, so whatever is not covered here is carried over to the next packets.
+    // https://www.rfc-editor.org/rfc/rfc7845#section-4.2
+    let skipped = decoded.min(*pre_skip);
+    *pre_skip -= skipped;
+    out.copy_within(skipped..decoded, 0);
+    Ok(decoded - skipped)
+}
+
 pub struct AsyncDecoder {
     pr_ogg: ogg::reading::async_api::PacketReader<tokio::io::DuplexStream>,
     decoder: opus2::Decoder,
+    sample_rate: usize,
+    /// Samples, at `sample_rate`, to discard per RFC 7845 section 4.2.
+    pre_skip: usize,
     pcm_buf: Vec<f32>,
     size_in_buf: usize,
     flush_every_n_samples: usize,
@@ -213,7 +251,15 @@ impl AsyncDecoder {
             }
             Ok::<_, crate::Error>(())
         });
-        let s = Self { pr_ogg, decoder, pcm_buf, size_in_buf: 0, flush_every_n_samples };
+        let s = Self {
+            pr_ogg,
+            decoder,
+            sample_rate,
+            pre_skip: 0,
+            pcm_buf,
+            size_in_buf: 0,
+            flush_every_n_samples,
+        };
         Ok((s, tx_sync))
     }
 
@@ -225,13 +271,12 @@ impl AsyncDecoder {
                 None => return Ok(None),
                 Some(v) => v?,
             };
-            if packet.data.starts_with(b"OpusHead") || packet.data.starts_with(b"OpusTags") {
-                continue;
-            }
-            let read_size = self.decoder.decode_float(
+            let read_size = decode_packet(
+                &mut self.decoder,
+                self.sample_rate,
+                &mut self.pre_skip,
                 &packet.data,
                 &mut self.pcm_buf[self.size_in_buf..],
-                /* Forward Error Correction */ false,
             )?;
             self.size_in_buf += read_size;
             // flush the data every half timestep
@@ -247,6 +292,9 @@ impl AsyncDecoder {
 pub struct Decoder {
     pr_ogg: crate::ogg_pager::PacketReader,
     decoder: opus2::Decoder,
+    sample_rate: usize,
+    /// Samples, at `sample_rate`, to discard per RFC 7845 section 4.2.
+    pre_skip: usize,
     pcm_buf: Vec<f32>,
     size_in_buf: usize,
     flush_every_n_samples: usize,
@@ -257,20 +305,27 @@ impl Decoder {
         let pcm_buf = vec![0f32; flush_every_n_samples + sample_rate * 5];
         let pr_ogg = crate::ogg_pager::PacketReader::new();
         let decoder = opus2::Decoder::new(sample_rate as u32, opus2::Channels::Mono)?;
-        let s = Self { pr_ogg, decoder, pcm_buf, size_in_buf: 0, flush_every_n_samples };
+        let s = Self {
+            pr_ogg,
+            decoder,
+            sample_rate,
+            pre_skip: 0,
+            pcm_buf,
+            size_in_buf: 0,
+            flush_every_n_samples,
+        };
         Ok(s)
     }
 
     pub fn decode(&mut self, data: &[u8]) -> Result<Option<&[f32]>> {
         self.pr_ogg.append_bytes(data);
         while let Some(packet) = self.pr_ogg.next()? {
-            if packet.starts_with(b"OpusHead") || packet.starts_with(b"OpusTags") {
-                continue;
-            }
-            let read_size = self.decoder.decode_float(
+            let read_size = decode_packet(
+                &mut self.decoder,
+                self.sample_rate,
+                &mut self.pre_skip,
                 &packet,
                 &mut self.pcm_buf[self.size_in_buf..],
-                /* Forward Error Correction */ false,
             )?;
             self.size_in_buf += read_size;
         }
@@ -317,6 +372,121 @@ mod tests {
             assert_eq!(head.channel_count, 2);
         }
         Ok(())
+    }
+
+    /// Rate at which the test streams are encoded.
+    const TEST_ENCODE_RATE: usize = 24_000;
+    /// Samples per encoded packet, at `TEST_ENCODE_RATE` (40 ms).
+    const TEST_FRAME_LEN: usize = 960;
+    const TEST_FRAMES: usize = 10;
+
+    /// An Ogg Opus stream of `TEST_FRAMES` packets of a sine wave, whose hand-crafted ID header
+    /// declares `pre_skip` samples (at 48 kHz) of pre-skip.
+    fn encode_stream(pre_skip: u16) -> Result<Vec<u8>> {
+        let mut head = Vec::new();
+        head.extend_from_slice(b"OpusHead");
+        head.extend_from_slice(&[1, 1]); // version, channel count
+        head.extend_from_slice(&pre_skip.to_le_bytes());
+        head.extend_from_slice(&(TEST_ENCODE_RATE as u32).to_le_bytes());
+        head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+        head.push(0); // channel mapping family
+        let mut pw = ogg::PacketWriter::new(Vec::new());
+        pw.write_packet(head, 42, ogg::PacketWriteEndInfo::EndPage, 0)?;
+        let mut tags = Vec::new();
+        write_opus_tags(&mut tags, &[])?;
+        pw.write_packet(tags, 42, ogg::PacketWriteEndInfo::EndPage, 0)?;
+
+        let mut encoder = opus2::Encoder::new(
+            TEST_ENCODE_RATE as u32,
+            opus2::Channels::Mono,
+            opus2::Application::Voip,
+        )?;
+        let mut opus_buf = vec![0u8; 4000];
+        for frame in 0..TEST_FRAMES {
+            let pcm: Vec<f32> = (frame * TEST_FRAME_LEN..(frame + 1) * TEST_FRAME_LEN)
+                .map(|i| 0.5 * (i as f32 * 0.05).sin())
+                .collect();
+            let size = encoder.encode_float(&pcm, &mut opus_buf)?;
+            let end = if frame + 1 == TEST_FRAMES {
+                ogg::PacketWriteEndInfo::EndStream
+            } else {
+                ogg::PacketWriteEndInfo::EndPage
+            };
+            let granule = ((frame + 1) * TEST_FRAME_LEN * 48_000 / TEST_ENCODE_RATE) as u64;
+            pw.write_packet(opus_buf[..size].to_vec(), 42, end, granule)?;
+        }
+        Ok(pw.into_inner())
+    }
+
+    /// Bytes fed to the decoders per call, small enough to split pages across calls.
+    const TEST_CHUNK_LEN: usize = 100;
+
+    /// Decodes `stream` with `Decoder` at `output_rate`, returning all the samples it yields.
+    fn decode_sync(stream: &[u8], output_rate: usize) -> Result<Vec<f32>> {
+        let mut decoder = Decoder::new(output_rate, 1)?;
+        let mut out = Vec::new();
+        for chunk in stream.chunks(TEST_CHUNK_LEN) {
+            if let Some(pcm) = decoder.decode(chunk)? {
+                out.extend_from_slice(pcm);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Decodes `stream` with `AsyncDecoder` at `output_rate`, returning all the samples it yields.
+    fn decode_async(stream: &[u8], output_rate: usize) -> Result<Vec<f32>> {
+        tokio::runtime::Runtime::new()?.block_on(async {
+            let (mut decoder, tx) = AsyncDecoder::new(output_rate, 1)?;
+            for chunk in stream.chunks(TEST_CHUNK_LEN) {
+                tx.send(chunk.to_vec()).unwrap();
+            }
+            drop(tx);
+            let mut out = Vec::new();
+            while let Some(pcm) = decoder.read().await? {
+                out.extend_from_slice(pcm);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Checks that `decode` drops exactly the pre-skip declared in the ID header, converted to the
+    /// output rate, and that the dropped samples are the first ones.
+    fn assert_pre_skip_removed(decode: fn(&[u8], usize) -> Result<Vec<f32>>) -> Result<()> {
+        // (pre-skip at 48 kHz, output rate, samples expected to be dropped at that rate)
+        let cases = [
+            (312, 24_000, 156),
+            // Rounded up, so no sample starting within the pre-skip is kept.
+            (313, 24_000, 157),
+            // Longer than one decoded packet (960 samples at 24 kHz), so it spans several.
+            (3840, 24_000, 1920),
+            (312, 48_000, 312),
+            // Longer than one decoded packet (1920 samples at 48 kHz).
+            (3840, 48_000, 3840),
+        ];
+        for (pre_skip, output_rate, dropped) in cases {
+            let full = decode(&encode_stream(0)?, output_rate)?;
+            assert_eq!(full.len(), TEST_FRAMES * TEST_FRAME_LEN * output_rate / TEST_ENCODE_RATE);
+            let trimmed = decode(&encode_stream(pre_skip)?, output_rate)?;
+            assert_eq!(trimmed.len(), full.len() - dropped, "pre-skip {pre_skip} at {output_rate}");
+            assert_eq!(trimmed, full[dropped..], "pre-skip {pre_skip} at {output_rate}");
+        }
+        Ok(())
+    }
+
+    // RFC 7845 section 4.2: `Decoder` discards the first pre-skip samples of the stream, scaled
+    // to its output rate, and returns everything after them, even when the pre-skip spans
+    // several packets.
+    // https://www.rfc-editor.org/rfc/rfc7845#section-4.2
+    #[test]
+    fn decoder_drops_pre_skip() -> Result<()> {
+        assert_pre_skip_removed(decode_sync)
+    }
+
+    // RFC 7845 section 4.2: same property as `decoder_drops_pre_skip`, for `AsyncDecoder`.
+    // https://www.rfc-editor.org/rfc/rfc7845#section-4.2
+    #[test]
+    fn async_decoder_drops_pre_skip() -> Result<()> {
+        assert_pre_skip_removed(decode_async)
     }
 
     #[test]
